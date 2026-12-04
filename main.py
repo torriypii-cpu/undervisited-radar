@@ -7,18 +7,24 @@ likeliest first.
 
 Method, fitted on the competition's twelve public practice snapshots:
 
-* Each game gets a robust 30-day projection. A log-linear trend is
-  fitted to its daily visits (recent window weighted more, spike days
-  dropped), the fitted growth is shrunk toward the platform average,
-  and the last-days level is projected forward 30 days.
+* Each game gets a robust 30-day projection. Robust (Theil-Sen)
+  slopes of its log daily visits are fitted over a long window
+  (12 days) and a short window (6 days), mixed 62:38, with spike
+  days clipped to the window level first; the fitted growth is
+  capped, because past growth regresses toward the platform
+  average, and the recent level is projected forward 30 days.
 * A small logistic model turns the projection, the game's level,
   favorites rate, session length, recency and shape of growth, and
   whether it is a steady grower, a fresh launch, or a fading spike
   into a breakout probability.
-* The platform as a whole is measured too: when the median recent
-  growth across all games is deeply negative, the week looks like one
-  where nothing breaks out, and the answer is the empty list. The
-  number of picks adapts to how many growing games the week holds.
+* The week itself is measured two ways: the median recent growth
+  across all games (a deeply negative platform means a week where
+  nothing breaks out, answered with an empty list), and a week
+  signal from mature games' first-half versus second-half totals,
+  which sets the expected number of breakouts. The number of picks
+  is the length that maximises the expected rank-discounted score
+  under that expectation, so quiet weeks get a short list and viral
+  weeks a full one.
 
 Standard library only, no network, deterministic.
 """
@@ -34,15 +40,17 @@ import os
 #   is_steady, is_launch, is_decay, is_steady*log_ratio,
 #   is_launch_day1, is_launch_day1*favr*10, is_launch_day1*sess/20
 WEIGHTS = [
-    0.481002, 0.256691, 0.25056, 0.234302, 0.236463, 0.215421,
-    -0.011186, 0.086499, 0.290148, 0.101955, 0.105706, 0.275801,
-    0.097131, -0.216656, 0.333671, 0.08881, 0.06751, 0.096916,
+    0.472506, 0.183829, 0.240824, 0.226994, 0.234222, 0.211508,
+    -0.02639, 0.087023, 0.209077, -0.132622, 0.110989, 0.310554,
+    0.09742, -0.248247, 0.381485, 0.089024, 0.06744, 0.096904,
 ]
-BIAS = -3.394531
+BIAS = -3.398356
 
-P_FLOOR = 0.05        # minimum breakout probability to list a game
+P_FLOOR = 0.03        # minimum breakout probability to list a game
 EMPTY_MED_SLOPE = -0.017  # platform median slope at/below which the week
                           # is treated as a no-breakout week
+# Rank-discount weights, 1 / log2(rank + 1), for ranks 1..10.
+DISCOUNT = [1.0 / math.log2(i + 2) for i in range(10)]
 
 
 def median(xs):
@@ -81,39 +89,57 @@ def classify(daily, days_since_release):
     return "steady"
 
 
+def theil_sen(xs, ys):
+    """Median pairwise slope: a robust trend that a single spike
+    cannot drag around the way least squares can."""
+    slopes = []
+    for i in range(len(xs)):
+        for j in range(i + 1, len(xs)):
+            if xs[j] != xs[i]:
+                slopes.append((ys[j] - ys[i]) / (xs[j] - xs[i]))
+    return median(slopes) if slopes else 0.0
+
+
+def clip_spikes(pairs, factor=2.4):
+    """Cap days far above their window's median down to that level,
+    so one spike day does not set the trend."""
+    vals = [x for _, x in pairs]
+    m = median(vals)
+    if m <= 0:
+        return pairs
+    return [(i, min(x, factor * m)) for i, x in pairs]
+
+
 def project(game):
     """Project the game's visits over the next 30 days.
 
     Returns (projection, level, recent_growth_factor).
-    A log-linear trend is fitted to the recent window with spike days
-    (far above the window median) dropped; the trend blends the
-    recent window with the full window; future growth is capped,
-    because past growth regresses toward the platform average.
+    Theil-Sen slopes of the log daily visits over a long window
+    (12 days) and a short window (6 days) are mixed 62:38 after
+    spike days are clipped; future growth is capped, because past
+    growth regresses toward the platform average.
     """
     daily = game["daily_visits"]
     nz = [(i, x) for i, x in enumerate(daily) if x > 0]
     if not nz:
         return 0.0, 0.0, 1.0
-    win = nz[-7:]
-    med_win = median([x for _, x in win])
-    keep = [(i, x) for i, x in win if x <= 2.0 * med_win or med_win == 0]
-    if len(keep) < 2:
-        keep = win
-    slope_rec = logfit_slope([i for i, _ in keep],
-                             [math.log(x) for _, x in keep])
-    slope_full = logfit_slope([i for i, _ in nz],
-                              [math.log(x) for _, x in nz])
-    slope = 0.7 * slope_rec + 0.3 * slope_full
+    long_w = clip_spikes(nz[-12:])
+    short_w = clip_spikes(nz[-6:])
+    slope_long = theil_sen([i for i, _ in long_w],
+                           [math.log(x) for _, x in long_w])
+    slope_short = theil_sen([i for i, _ in short_w],
+                            [math.log(x) for _, x in short_w])
+    slope = 0.62 * slope_long + 0.38 * slope_short
     growth = math.exp(slope) - 1.0
     growth = max(-0.06, min(0.13, growth))
     future = 1.0 + growth
-    level = median([x for _, x in keep[-3:]])
+    level = median([x for _, x in short_w[-3:]])
     total = 0.0
     step = level
     for _ in range(30):
         step *= future
         total += step
-    return total, level, math.exp(slope_rec)
+    return total, level, math.exp(slope_short)
 
 
 def game_features(game):
@@ -199,9 +225,30 @@ def platform_stats(games):
     return med, growers, len(slopes)
 
 
+def week_signal(games):
+    """Median daily log growth of mature games (released at least
+    14 days ago, 14-day total at least 140 visits): the log of the
+    second-half total over the first-half total, divided by 7.
+    On the practice weeks this sits near -0.02 with no breakouts,
+    -0.01 in a quiet week, +0.005 in a normal week and +0.03 in a
+    viral week, so it estimates how many breakouts to expect."""
+    vals = []
+    for game in games:
+        daily = game["daily_visits"]
+        if game["days_since_release"] < 14 or sum(daily) < 140:
+            continue
+        first = sum(daily[:7])
+        last = sum(daily[-7:])
+        if first <= 0 or last <= 0:
+            continue
+        vals.append(math.log(last / first) / 7.0)
+    vals.sort()
+    return vals[len(vals) // 2] if vals else 0.0
+
+
 def rank_games(snapshot):
     games = snapshot.get("games", [])
-    med_slope, growers, n_slopes = platform_stats(games)
+    med_slope, _growers, n_slopes = platform_stats(games)
     eligible = [g for g in games if g["visits"] < 25000]
     if not eligible:
         return []
@@ -215,15 +262,27 @@ def rank_games(snapshot):
         ((breakout_probability(g), g["id"]) for g in eligible),
         key=lambda t: (-t[0], t[1]),
     )
-    if growers >= 60:
-        limit = 10
-    elif growers >= 45:
-        limit = 8
-    elif growers >= 35:
-        limit = 5
+    signal = week_signal(games)
+    if signal >= 0.02:
+        expected_breakouts = 14
+    elif signal >= 0.0:
+        expected_breakouts = 6
+    elif signal >= -0.013:
+        expected_breakouts = 3
     else:
-        limit = 4
-    ranked = [gid for p, gid in scored if p >= P_FLOOR][:limit]
+        expected_breakouts = 1
+    # Choose the list length that maximises the expected score under
+    # the rank-discount formula: each extra pick adds its probability
+    # times its discount, but once the list is longer than the
+    # expected breakouts it also grows the denominator.
+    best_k, best_value = 1, -1.0
+    for k in range(1, 11):
+        num = sum(p * DISCOUNT[i] for i, (p, _) in enumerate(scored[:k]))
+        den = sum(DISCOUNT[:max(k, expected_breakouts)])
+        value = num / den
+        if value > best_value:
+            best_value, best_k = value, k
+    ranked = [gid for p, gid in scored[:best_k] if p >= P_FLOOR]
     if not ranked:
         # Weak week, but not a no-breakout week: still name the single
         # likeliest game rather than score a certain zero.

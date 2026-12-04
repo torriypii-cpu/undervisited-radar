@@ -12,16 +12,19 @@ the games under 25,000 total visits most likely to pass 100,000 visits
 within the 30 days after the snapshot, likeliest first.
 
 The ranking combines a robust projection of each game's next 30 days
-(log-linear trend fitted on the recent window with spike days removed,
-future growth shrunk toward the platform average) with a small
-logistic model fitted on the competition's twelve public practice
-snapshots. The model weighs the projected 30-day total against the
-visits still needed, the game's level, favorites rate, session length,
-recency of growth, and whether the game is a steady grower, a fresh
-launch, or a fading spike. A platform-level check (median recent
-growth across all games) detects weeks where nothing is likely to
-break out and answers with an empty list, and the number of picks
-adapts to how strong the week looks.
+(robust Theil-Sen slopes of log daily visits over long and short
+windows, mixed 62:38, with spike days clipped to the window level;
+future growth capped) with a small logistic model fitted on the
+competition's twelve public practice snapshots. The model weighs the
+projected 30-day total against the visits still needed, the game's
+level, favorites rate, session length, recency of growth, and whether
+the game is a steady grower, a fresh launch, or a fading spike.
+A platform-level check (median recent growth across all games)
+detects weeks where nothing is likely to break out and answers with
+an empty list, and a week signal from mature games' first-half
+versus second-half totals sets the expected number of breakouts,
+from which the list length that maximises the expected
+rank-discounted score is chosen.
 
 ## Usage
 
